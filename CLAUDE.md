@@ -182,7 +182,7 @@ If you see this error:
 
 **CI cluster startup issues**
 
-The `test-compliance-versions` workflow provisions clusters with `palmsoftware/quick-ocp` (matrix: OCP 4.20/4.21, operator v1.8.2/v1.9.0). It still uses the `CRC_PULL_SECRET` secret as the pull secret:
+The `test-compliance-versions` workflow provisions clusters with `palmsoftware/quick-ocp` (matrix: OCP 4.22/5.0, operator v1.8.2/v1.9.0). It still uses the `CRC_PULL_SECRET` secret as the pull secret:
 - Ensure `CRC_PULL_SECRET` is configured
 - API server connection refused errors during startup are normal
 - The job skips markdown-only PRs (`paths-ignore: docs/**, *.md`)
