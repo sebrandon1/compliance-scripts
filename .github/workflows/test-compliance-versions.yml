@@ -27,6 +27,8 @@ jobs:
     # Pinned to 24.04: quick-ocp refuses OCP < 4.22 on the 26.04 image
     # (older CRC fails SSH during start). Revisit when the matrix moves to 4.22+.
     runs-on: ubuntu-24.04
+    # Bound a hung `oc wait`/rollout so a stuck job cannot burn the 6h default.
+    timeout-minutes: 180
     if: github.repository_owner == 'sebrandon1' && github.actor != 'dependabot[bot]'
     strategy:
       fail-fast: false
@@ -70,7 +72,39 @@ jobs:
             exit 1
           fi
 
-      - name: Setup quick-ocp cluster (OCP ${{ steps.inputs.outputs.ocp_version }})
+      # quick-ocp already retries its own mirror connectivity check 5x (~90s),
+      # but a transient 403 on mirror.openshift.com still fails the whole job.
+      # A `uses:` step cannot be wrapped in nick-fields/retry, so the second
+      # attempt is a duplicate gated on the first one's outcome.
+      - name: Setup quick-ocp cluster (OCP ${{ steps.inputs.outputs.ocp_version }}) [attempt 1]
+        id: setup
+        uses: palmsoftware/quick-ocp@v1.1.2
+        continue-on-error: true
+        with:
+          ocpPullSecret: $OCP_PULL_SECRET
+          desiredOCPVersion: ${{ steps.inputs.outputs.ocp_version }}
+          bundleCache: true
+          waitForOperatorsReady: true
+        env:
+          OCP_PULL_SECRET: ${{ secrets.CRC_PULL_SECRET }}
+
+      - name: Reset partial cluster state before setup retry
+        if: steps.setup.outcome == 'failure'
+        run: |
+          set -uo pipefail
+          echo "::warning::quick-ocp setup attempt 1 failed, resetting and retrying in 60s..."
+          # A failed attempt can leave a half-started CRC VM and stale
+          # pull-secret temp dirs behind; clear those before retrying.
+          pkill -f crc || true
+          if command -v crc >/dev/null 2>&1; then
+            crc delete -f >/dev/null 2>&1 || true
+          fi
+          rm -rf /home/runner/work/_temp/quick-ocp-pull-secret.* 2>/dev/null || true
+          sleep 60
+
+      - name: Setup quick-ocp cluster (OCP ${{ steps.inputs.outputs.ocp_version }}) [attempt 2]
+        id: setup_retry
+        if: steps.setup.outcome == 'failure'
         uses: palmsoftware/quick-ocp@v1.1.2
         with:
           ocpPullSecret: $OCP_PULL_SECRET
@@ -79,6 +113,15 @@ jobs:
           waitForOperatorsReady: true
         env:
           OCP_PULL_SECRET: ${{ secrets.CRC_PULL_SECRET }}
+
+      - name: Verify cluster setup succeeded
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.setup.outcome }}" != "success" && "${{ steps.setup_retry.outcome }}" != "success" ]]; then
+            echo "::error::quick-ocp cluster setup failed on both attempts"
+            exit 1
+          fi
+          echo "Cluster setup succeeded (attempt 1: ${{ steps.setup.outcome }}, attempt 2: ${{ steps.setup_retry.outcome }})"
 
       - name: Verify cluster version
         run: |
@@ -108,9 +151,17 @@ jobs:
             fi
             if [ "$attempt" -lt 2 ]; then
               echo "::warning::Attempt $attempt failed, cleaning up and retrying in 60s..."
+              # Capture cluster state before destroying it; otherwise a flake is
+              # impossible to triage after the fact.
+              {
+                echo "=== pods ==="; oc get pods -A -o wide || true
+                echo "=== profilebundles ==="; oc get profilebundles -n openshift-compliance -o yaml || true
+                echo "=== recent events ==="; oc get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -50 || true
+              } > "diagnostics-attempt-${attempt}.txt" 2>&1 || true
+              # `make clean` only clears local files, so reset the cluster too or
+              # attempt 2 inherits crashlooping parsers and fails the same way.
               make clean 2>/dev/null || true
-              oc delete subscription --all -n openshift-compliance --ignore-not-found=true 2>/dev/null || true
-              oc delete csv --all -n openshift-compliance --ignore-not-found=true 2>/dev/null || true
+              oc delete namespace openshift-compliance --ignore-not-found=true --timeout=300s 2>/dev/null || true
               oc delete catalogsource compliance-operator -n openshift-marketplace --ignore-not-found=true 2>/dev/null || true
               sleep 60
             fi
@@ -147,3 +198,4 @@ jobs:
             compliance-results-*.json
             compliance-suites-*.yaml
             actual-baseline-*.json
+            diagnostics-attempt-*.txt
