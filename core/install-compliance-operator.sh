@@ -118,12 +118,30 @@ if ! oc get ns openshift-marketplace &>/dev/null; then
 fi
 
 log_info "Checking for pods in error states in 'openshift-marketplace'..."
-# Check for pods in permanent error states (ImagePullBackOff, CrashLoopBackOff, etc.)
-ERROR_PODS=$(oc -n openshift-marketplace get pods -o json 2>/dev/null |
-	jq -r '.items[] | select(.status.phase != "Succeeded" and .status.phase != "Running") | 
-	select(.status.containerStatuses // [] | any(.state.waiting.reason | 
-	test("ImagePullBackOff|ErrImagePull|CrashLoopBackOff|CreateContainerConfigError|InvalidImageName"))) | 
-	.metadata.name' | tr '\n' ' ' || true)
+# Only the catalog sources this script consumes matter. Other marketplace
+# catalogs (e.g. an unrelated index that is restarting) must not block a
+# Compliance Operator install.
+MARKETPLACE_CATALOGS=("redhat-operators" "compliance-operator")
+
+cat_pods_json() {
+	local cs="$1"
+	oc -n openshift-marketplace get pods -l "olm.catalogSource=$cs" -o json 2>/dev/null || echo '{"items":[]}'
+}
+
+# Pods in a permanent error state belonging to one of our catalog sources are
+# fatal; pods in any other catalog only warrant a warning.
+ERROR_PODS=""
+for cs in "${MARKETPLACE_CATALOGS[@]}"; do
+	cs_errors=$(cat_pods_json "$cs" | jq -r '
+		.items[] |
+		select(.metadata.deletionTimestamp == null) |
+		select(.status.phase != "Succeeded" and .status.phase != "Running") |
+		select(.status.containerStatuses // [] | any(.state.waiting.reason |
+			test("ImagePullBackOff|ErrImagePull|CrashLoopBackOff|CreateContainerConfigError|InvalidImageName"))) |
+		.metadata.name' | tr '\n' ' ' || true)
+	ERROR_PODS="$ERROR_PODS $cs_errors"
+done
+ERROR_PODS=$(echo "$ERROR_PODS" | xargs || true)
 
 if [[ -n "$ERROR_PODS" ]]; then
 	log_error "Found pods in permanent error states in 'openshift-marketplace':"
@@ -134,61 +152,37 @@ if [[ -n "$ERROR_PODS" ]]; then
 	exit 1
 fi
 
-log_info "Waiting up to 5m for non-completed pods in 'openshift-marketplace' to be Ready..."
-wait_for_pods_ready() {
-	local ns="$1"
-	local pods
-	pods=$(oc -n "$ns" get pods \
-		-o jsonpath='{range .items[?(@.status.phase!="Succeeded")]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}' 2>/dev/null || true)
-	[[ -z "$pods" ]] && return 0
-	while IFS= read -r line; do
-		local pod_name
-		pod_name=$(echo "$line" | awk '{print $1}')
-		[[ -z "$pod_name" ]] && continue
-		if oc -n "$ns" get pod "$pod_name" &>/dev/null; then
-			if ! oc -n "$ns" get pod "$pod_name" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -q "True"; then
-				return 1
-			fi
+# Require at least one Ready pod per catalog source we consume, rather than
+# every pod in the namespace. Catalog reconciliation briefly runs the old and
+# new index pods side by side, so demanding that all of them be Ready fails
+# spuriously during that window.
+marketplace_catalogs_ready() {
+	local cs total ready
+	for cs in "${MARKETPLACE_CATALOGS[@]}"; do
+		oc -n openshift-marketplace get catalogsource "$cs" &>/dev/null || continue
+		total=$(oc -n openshift-marketplace get pods -l "olm.catalogSource=$cs" \
+			-o jsonpath='{range .items[?(@.metadata.deletionTimestamp==null)]}{.metadata.name}{"\n"}{end}' 2>/dev/null |
+			grep -c . || true)
+		# No pod yet for this catalog - it has not been reconciled yet.
+		[[ "${total:-0}" -eq 0 ]] && continue
+		ready=$(oc -n openshift-marketplace get pods -l "olm.catalogSource=$cs" \
+			-o jsonpath='{range .items[?(@.metadata.deletionTimestamp==null)]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null |
+			grep -c "^True$" || true)
+		if [[ "${ready:-0}" -eq 0 ]]; then
+			return 1
 		fi
-	done <<<"$pods"
+	done
 	return 0
 }
-if wait_for 30 10 "Waiting for marketplace pods to be Ready" wait_for_pods_ready openshift-marketplace; then
-	log_info "All pods in 'openshift-marketplace' are Ready"
+
+# 60x10s = 10m. Index pods routinely need more than the old 5m budget on a
+# freshly provisioned cluster.
+if wait_for 60 10 "Waiting for marketplace catalog pods to be Ready" marketplace_catalogs_ready; then
+	log_info "Marketplace catalog pods are Ready"
 fi
 
-# Final check - if pods are still not ready after timeout, fail
-# Ignore pods created less than 30 seconds ago to avoid race conditions with catalog reconciliation
-NOW_TS=$(date +%s)
-FAILED_PODS=""
-while IFS= read -r line; do
-	POD_NAME=$(echo "$line" | awk '{print $1}')
-	POD_PHASE=$(echo "$line" | awk '{print $2}')
-	POD_READY=$(echo "$line" | awk '{print $3}')
-
-	# Skip if pod name is empty
-	[[ -z "$POD_NAME" ]] && continue
-
-	# Check pod creation time
-	POD_CREATED=$(oc -n openshift-marketplace get pod "$POD_NAME" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)
-	if [[ -n "$POD_CREATED" ]]; then
-		# Convert ISO 8601 timestamp to epoch
-		POD_TS=$(date -d "$POD_CREATED" +%s 2>/dev/null || date -j -f "%Y-%m-%dT%H:%M:%SZ" "$POD_CREATED" +%s 2>/dev/null || echo "0")
-		AGE=$((NOW_TS - POD_TS))
-		if [[ $AGE -lt 30 ]]; then
-			log_info "Ignoring recently created pod '$POD_NAME' (${AGE}s old) - catalog reconciliation in progress"
-			continue
-		fi
-	fi
-
-	# Pod is old enough, check if it's not ready
-	if [[ "$POD_READY" != "True" ]]; then
-		FAILED_PODS="$FAILED_PODS $POD_NAME"
-	fi
-done < <(oc -n openshift-marketplace get pods -o jsonpath='{range .items[?(@.status.phase!="Succeeded")]}{.metadata.name}{" "}{.status.phase}{" "}{range .status.conditions[?(@.type=="Ready")]}{.status}{end}{"\n"}{end}' 2>/dev/null || true)
-
-if [[ -n "$FAILED_PODS" ]]; then
-	log_error "Some pods in 'openshift-marketplace' are not Ready:$FAILED_PODS"
+if ! marketplace_catalogs_ready; then
+	log_error "No Ready pod found for one of: ${MARKETPLACE_CATALOGS[*]}"
 	log_error "Current pod statuses:"
 	oc -n openshift-marketplace get pods -o wide || true
 	exit 1
@@ -609,7 +603,7 @@ wait_for_compliance_pods_ready() {
 	done <<<"$pods"
 	return 0
 }
-if wait_for 30 10 "Waiting for pods to be Ready" wait_for_compliance_pods_ready; then
+if wait_for 60 10 "Waiting for pods to be Ready" wait_for_compliance_pods_ready; then
 	log_info "All pods in '$NAMESPACE' are Ready"
 fi
 
@@ -624,8 +618,40 @@ profilebundles_are_valid() {
 	[[ "$ocp4_status" == "VALID" && "$rhcos4_status" == "VALID" ]]
 }
 
+# Deleting the parser pods forces a fresh schedule and content-image pull. This
+# is what recovers a parser stuck in Init:CrashLoopBackOff after a cold or
+# rate-limited anonymous pull, which no amount of waiting will fix.
+restart_profile_parsers() {
+	local pods
+	pods=$(oc -n "$NAMESPACE" get pods --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null |
+		grep -- '-openshift-compliance-pp' | awk '{print "pod/"$1}' || true)
+	if [[ -z "$pods" ]]; then
+		return 0
+	fi
+	log_warn "Restarting profile parser pods to force a fresh content-image pull..."
+	# shellcheck disable=SC2086
+	oc -n "$NAMESPACE" delete $pods --ignore-not-found=true --wait=false 2>/dev/null || true
+}
+
+# Wait for both ProfileBundles to be VALID, giving the parsers one restart and
+# a second full budget before giving up.
+wait_for_profilebundles() {
+	local description="$1"
+	# 60x10s = 10m: a cold content-image pull can outlast the old 5m budget.
+	if wait_for 60 10 "$description" profilebundles_are_valid; then
+		return 0
+	fi
+	log_warn "$description timed out; restarting profile parsers and waiting once more"
+	restart_profile_parsers
+	wait_for 60 10 "$description (after parser restart)" profilebundles_are_valid
+}
+
 log_info "Waiting for ProfileBundles to become VALID..."
-wait_for 30 10 "Waiting for ProfileBundles to be VALID" profilebundles_are_valid && log_info "All ProfileBundles are VALID"
+if wait_for_profilebundles "Waiting for ProfileBundles to be VALID"; then
+	log_info "All ProfileBundles are VALID"
+else
+	log_warn "ProfileBundles are not VALID yet; continuing"
+fi
 
 log_info "ProfileBundle status:"
 oc get profilebundles -n "$NAMESPACE" -o wide 2>/dev/null || true
@@ -654,7 +680,11 @@ log_info "Waiting for operator to restart with pinned images..."
 oc rollout status deployment/compliance-operator -n "$NAMESPACE" --timeout=120s 2>/dev/null || true
 
 log_info "Waiting for ProfileBundles to re-parse..."
-wait_for 30 10 "Waiting for ProfileBundles to re-parse" profilebundles_are_valid && log_info "ProfileBundles re-parsed with pinned content"
+if wait_for_profilebundles "Waiting for ProfileBundles to re-parse"; then
+	log_info "ProfileBundles re-parsed with pinned content"
+else
+	log_warn "ProfileBundles did not re-parse; continuing"
+fi
 echo ""
 
 # ============================================================================

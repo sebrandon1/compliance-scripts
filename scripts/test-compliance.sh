@@ -42,11 +42,46 @@ step 2 9 "Waiting for Compliance Operator pods to be Ready..."
 retry 3 5 oc -n "$NS" get pods
 wait_for 3 10 "Waiting for pods to appear" oc -n "$NS" get pods -o jsonpath='{.items[0].metadata.name}'
 
-NSPODS=$(oc -n "$NS" get pods -o jsonpath='{range .items[?(@.status.phase!="Succeeded")]}{.metadata.name}{"\n"}{end}' | tr '\n' ' ' | xargs || true)
-if [[ -n "$NSPODS" ]]; then
-	# shellcheck disable=SC2086
-	oc -n "$NS" wait --for=condition=Ready pod $NSPODS --timeout=600s
-fi
+# Pods stuck in CrashLoopBackOff or ImagePullBackOff will never satisfy
+# `oc wait`; deleting them lets the owning ReplicaSet retry the pull. Two
+# rounds of that recovers the cold/rate-limited anonymous content-image pull.
+wait_for_pods_ready_resilient() {
+	local round timeout="${1:-600}"
+	for round in 1 2; do
+		local pods
+		pods=$(oc -n "$NS" get pods --no-headers \
+			-o custom-columns=NAME:.metadata.name,PHASE:.status.phase 2>/dev/null |
+			awk '$2 != "Succeeded" {print $1}' | tr '\n' ' ' | xargs || true)
+		if [[ -z "$pods" ]]; then
+			return 0
+		fi
+		# shellcheck disable=SC2086
+		if oc -n "$NS" wait --for=condition=Ready pod $pods --timeout="${timeout}s"; then
+			return 0
+		fi
+
+		local stuck
+		stuck=$(oc -n "$NS" get pods -o json 2>/dev/null | jq -r '
+			.items[] |
+			select(.metadata.deletionTimestamp == null) |
+			select([.status.containerStatuses[]?.state.waiting.reason,
+				.status.initContainerStatuses[]?.state.waiting.reason]
+				| any(. != null and test("CrashLoopBackOff|ImagePullBackOff|ErrImagePull"))) |
+			.metadata.name' | tr '\n' ' ' || true)
+
+		if [[ -z "${stuck// /}" ]]; then
+			log_error "Pods did not become Ready and none are in a restartable error state"
+			oc -n "$NS" get pods -o wide || true
+			return 1
+		fi
+		log_warn "Deleting pods stuck in an image error state: $stuck"
+		# shellcheck disable=SC2086
+		oc -n "$NS" delete pod $stuck --ignore-not-found=true --wait=false 2>/dev/null || true
+		sleep 30
+	done
+	return 1
+}
+wait_for_pods_ready_resilient 600
 log_success "All Compliance Operator pods are Ready"
 
 # Step 3: Assert ProfileBundles exist
