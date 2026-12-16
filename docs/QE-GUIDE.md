@@ -45,7 +45,7 @@ We maintain baselines for tested versions:
 
 > **OCP 5.1**: Dashboard and export data exist (`docs/_data/ocp-5_1.json`) but no committed QE expected-results baseline has been generated yet. Generate one with `make generate-expected OCP_VERSION=5.1` after a scan.
 
-CI (`test-compliance-versions.yml`) runs daily against quick-ocp clusters on OCP 4.20 and 4.21 with operator v1.8.2 and v1.9.0.
+CI (`test-compliance-versions.yml`) runs daily against quick-ocp clusters on OCP 4.22 and 5.0 with operator v1.8.2 and v1.9.0.
 
 ## Using with TailoredProfiles
 

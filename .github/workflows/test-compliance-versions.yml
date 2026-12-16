@@ -24,8 +24,9 @@ permissions: read-all
 jobs:
   test-compliance:
     name: test-compliance (${{ matrix.co_ref }}, ${{ matrix.ocp_version }})
-    # Pinned to 24.04: quick-ocp refuses OCP < 4.22 on the 26.04 image
-    # (older CRC fails SSH during start). Revisit when the matrix moves to 4.22+.
+    # Pinned to 24.04 deliberately: it is the runner the matrix is proven on.
+    # quick-ocp only supports the 26.04 image for OCP 4.22+, so the pin can be
+    # dropped whenever tracking the moving runner image is preferred.
     runs-on: ubuntu-24.04
     # Bound a hung `oc wait`/rollout so a stuck job cannot burn the 6h default.
     timeout-minutes: 180
@@ -34,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         co_ref: [v1.8.2, v1.9.0]
-        ocp_version: ['4.20', '4.21']
+        ocp_version: ['4.22', '5.0']
     permissions:
       contents: read
     steps:
